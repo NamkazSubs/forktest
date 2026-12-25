@@ -40,7 +40,9 @@ On a 445-test slice (`tests/Unit/Repositories`) that was run with `phpunit` itse
 the 14 failing tests were the same in both and fail for reasons unrelated to the runner (for example
 `connection() on null`).
 
-These are single runs on one machine. Expect about 10% noise, and different numbers on other suites.
+These are single runs on one machine. Expect about 10% noise, and different numbers on other suites. They were taken
+with version 0.1.0, before workers loaded a file once for several tests (see [CHANGELOG.md](CHANGELOG.md)). In that
+version the `Time:` line of the default mode left out discovery; it now covers the whole run in both modes.
 
 ## How it works
 
@@ -48,12 +50,14 @@ These are single runs on one machine. Expect about 10% noise, and different numb
    and requires the bootstrap file. It never loads test files.
 2. **Discovery in children.** One child per file loads the file, builds PHPUnit's `TestSuite` (so data providers
    run) and reports the test names back.
-3. **One fork per test.** Each test runs in its own child, which loads its own file, runs
-   `TestCase::run()`, sends the outcome over a socket and exits. At most `--jobs` children run at once.
-4. **Opcache.** `opcache.enable_cli` cannot be set with `ini_set()`, so forktest re-executes itself once with
+3. **One fork per test.** A worker loads a test file once and then forks one child for each of up to 25 of its tests.
+   The child runs `TestCase::run()`, sends the outcome over a socket and exits. The worker itself never runs a test, so
+   every child starts from the state right after loading the file. At most `--jobs` tests run at once.
+4. **Opcache on, Xdebug off.** `opcache.enable_cli` cannot be set with `ini_set()`, so forktest re-executes itself once with
    `-d opcache.enable_cli=1` when the extension is available. Forked children share the compiled scripts. Only
    forktest's own process tree is affected; `php.ini` and any running PHP-FPM or web app are untouched. Use
-   `--no-opcache` to skip this.
+   `--no-opcache` to skip this. Xdebug slows every process down, so the same re-execution switches it off. Set
+   `XDEBUG_MODE` to keep it, for example `XDEBUG_MODE=debug vendor/bin/forktest` for breakpoints.
 
 Why the parent must not load test files or app classes: a test that uses Mockery `alias:` or `overload:` fails with
 "class already exists" if the real class was already loaded before the fork. Keeping the parent clean is what makes
@@ -251,6 +255,9 @@ with ParaTest otherwise). If you rely on such diagnostics, for example while upg
   `<exclude>`, `<listeners>` and `<filter>` are ignored.
 - `setUpBeforeClass` and `tearDownAfterClass` run once per test, not once per class, in both modes.
 - Impact selection only knows what tests loaded through PHP `include`/autoload when the map was recorded (see above).
+- Anything created while a test file is loaded or its data providers run (an open database connection, an already
+  seeded `mt_rand()`) is shared by the up to 25 tests that are forked from the same worker. Create such things in
+  `setUp` instead.
 - Output printed by tests is discarded. A failing test shows the first two lines of its message unless you pass `-v`.
 - A test that produces no result for 120 s (change it with `--timeout`) is killed and reported as an error.
 
@@ -269,7 +276,8 @@ composer selftest            # or: bash scripts/selftest.sh [path/to/vendor/auto
 exception, unmet Mockery expectation, PHP notice, fatal error, skipped, incomplete, data providers, state leak), and
 checks that forktest reports the same totals PHPUnit does (13 tests, 8 assertions, 4 errors, 2 failures, 1 skipped,
 1 incomplete). It also checks `--filter`, `--group`, `--exclude-group`, `--stop-on-failure`, `--log-junit` (valid XML,
-same totals), `--timeout` (against `tests/fixtures/SlowTest.php`) and impact selection (`--record-map`, `--changed`,
+same totals), `--timeout` (against `tests/fixtures/SlowTest.php`), isolation between tests that share a worker, that
+timeouts and Ctrl-C leave no processes behind, the Xdebug switch, and impact selection (`--record-map`, `--changed`,
 in a throwaway git repository). Do not put `tests/fixtures` into a
 `phpunit.xml` testsuite.
 

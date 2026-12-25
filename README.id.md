@@ -41,7 +41,9 @@ di sana. Pada slice 445 test (`tests/Unit/Repositories`) yang dijalankan dengan 
 2,7 detik untuk forktest), 14 test yang gagal sama di keduanya dan gagal karena sebab yang tidak berhubungan dengan
 runner (misalnya `connection() on null`).
 
-Ini run tunggal di satu mesin. Perkirakan noise sekitar 10%, dan angka yang berbeda di suite lain.
+Ini run tunggal di satu mesin. Perkirakan noise sekitar 10%, dan angka yang berbeda di suite lain. Angkanya diambil
+dengan versi 0.1.0, sebelum worker memuat satu file sekali untuk beberapa test (lihat [CHANGELOG.md](CHANGELOG.md)). Di
+versi itu baris `Time:` pada mode default tidak menghitung discovery; sekarang ia mencakup seluruh run di kedua mode.
 
 ## Cara kerja
 
@@ -49,12 +51,16 @@ Ini run tunggal di satu mesin. Perkirakan noise sekitar 10%, dan angka yang berb
    server), lalu me-require file bootstrap. Ia tidak pernah memuat file test.
 2. **Discovery di child.** Satu child per file memuat file itu, membangun `TestSuite` PHPUnit (sehingga data provider
    ikut berjalan), dan melaporkan nama-nama test ke induk.
-3. **Satu fork per test.** Setiap test berjalan di child sendiri, yang memuat file-nya sendiri, menjalankan
-   `TestCase::run()`, mengirim hasilnya lewat socket, lalu keluar. Paling banyak `--jobs` child berjalan bersamaan.
-4. **Opcache.** `opcache.enable_cli` tidak bisa diatur lewat `ini_set()`, jadi forktest menjalankan ulang dirinya
+3. **Satu fork per test.** Satu worker memuat file test sekali, lalu mem-fork satu child untuk tiap test, maksimal 25
+   test. Child menjalankan `TestCase::run()`, mengirim hasilnya lewat socket, lalu keluar. Worker sendiri tidak pernah
+   menjalankan test, jadi setiap child mulai dari keadaan tepat setelah file dimuat. Paling banyak `--jobs` test
+   berjalan bersamaan.
+4. **Opcache menyala, Xdebug mati.** `opcache.enable_cli` tidak bisa diatur lewat `ini_set()`, jadi forktest menjalankan ulang dirinya
    sekali dengan `-d opcache.enable_cli=1` kalau ekstensinya tersedia. Child hasil fork berbagi script yang sudah
    dikompilasi. Hanya proses forktest sendiri yang terpengaruh; `php.ini` dan PHP-FPM atau aplikasi web yang sedang
-   berjalan tidak tersentuh. Pakai `--no-opcache` untuk melewati langkah ini.
+   berjalan tidak tersentuh. Pakai `--no-opcache` untuk melewati langkah ini. Xdebug memperlambat semua proses, jadi
+   ikut dimatikan saat dijalankan ulang. Isi `XDEBUG_MODE` untuk mempertahankannya, misalnya
+   `XDEBUG_MODE=debug vendor/bin/forktest` untuk breakpoint.
 
 Kenapa induk tidak boleh memuat file test atau kelas aplikasi: test yang memakai Mockery `alias:` atau `overload:`
 gagal dengan "class already exists" kalau kelas aslinya sudah dimuat sebelum fork. Menjaga induk tetap bersih itulah
@@ -256,6 +262,9 @@ kembali seperti biasa.
   dan `<filter>` diabaikan.
 - `setUpBeforeClass` dan `tearDownAfterClass` berjalan sekali per test, bukan sekali per class, di kedua mode.
 - Impact selection hanya tahu apa yang dimuat test lewat `include`/autoload PHP saat peta direkam (lihat di atas).
+- Apa pun yang dibuat saat file test dimuat atau data provider-nya berjalan (koneksi database yang terbuka,
+  `mt_rand()` yang sudah di-seed) terbagi ke maksimal 25 test yang di-fork dari worker yang sama. Buat hal seperti itu
+  di `setUp`.
 - Output yang dicetak test dibuang. Test yang gagal menampilkan dua baris pertama pesannya kecuali kamu memakai `-v`.
 - Test yang tidak menghasilkan hasil selama 120 detik (ubah dengan `--timeout`) dihentikan dan dilaporkan sebagai
   error.
@@ -276,7 +285,8 @@ gagal, exception, ekspektasi Mockery yang tidak terpenuhi, notice PHP, fatal err
 provider, kebocoran state), lalu memeriksa bahwa forktest melaporkan total yang sama dengan PHPUnit (13 test,
 8 assertion, 4 error, 2 failure, 1 skipped, 1 incomplete). Ia juga memeriksa `--filter`, `--group`,
 `--exclude-group`, `--stop-on-failure`, `--log-junit` (XML valid, total sama), `--timeout` (memakai
-`tests/fixtures/SlowTest.php`), dan impact selection (`--record-map`, `--changed`, di repository git sementara). Jangan masukkan `tests/fixtures` ke testsuite `phpunit.xml`.
+`tests/fixtures/SlowTest.php`), isolasi antar test yang berbagi worker, tidak adanya proses tertinggal setelah timeout
+atau Ctrl-C, pematian Xdebug, dan impact selection (`--record-map`, `--changed`, di repository git sementara). Jangan masukkan `tests/fixtures` ke testsuite `phpunit.xml`.
 
 Saat mengubah runner, bandingkan dengan PHPUnit atau ParaTest di suite nyata sebelum percaya pada peningkatan
 kecepatan: run yang lebih cepat baru berarti kalau total dan daftar test yang gagal tidak berubah. Dua bug yang

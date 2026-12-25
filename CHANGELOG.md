@@ -6,6 +6,23 @@ All notable changes to forktest are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The default mode loads a test file once per chunk of up to 25 tests instead of once per test, then forks one child per
+  test as before. Data providers no longer run again for every single test.
+- Xdebug is switched off for the run unless `XDEBUG_MODE` is set.
+- The `Time:` line and the JUnit time of the default mode now include discovery (and `--preload` sampling), as `--fast`
+  already did.
+
+### Fixed
+
+- The default number of workers on macOS is now the number of cores instead of always 4.
+- `--fast`: a test that timed out in a file with `alias:`/`overload:` kept running in the background, and the tests after
+  it were reported as errors without being run.
+- A test that calls `exit()` or dies on a fatal error no longer hangs the run when an extension deadlocks in its shutdown
+  after a fork (seen with `grpc`).
+- Processes started by a test are killed when the test times out, and Ctrl-C ends all workers.
+
 ## [0.1.0] - 2026-11-03
 
 First version. Not tagged or published yet.
