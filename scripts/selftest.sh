@@ -43,8 +43,110 @@ took=$(( $(date +%s) - start ))
 check "--timeout kills a hanging test" "Tests: 2, Assertions: 1, Errors: 1." "$slow"
 if [ "$took" -lt 15 ]; then echo "ok    --timeout returned in ${took}s (test sleeps 30s)"; else echo "FAIL  --timeout took ${took}s"; fail=1; fi
 
+# --- workers, isolation and process cleanup ------------------------------------------------------------------
+BASE="$(mktemp -d)"; TMP="$BASE"; trap 'rm -rf "$BASE"; rm -f "$JX"' EXIT
+W="$TMP/workers"; mkdir -p "$W"
+ftb() { php "$HERE/bin/forktest" --bootstrap "$BOOT" "$@"; }
+gone() { # label, pattern: no process whose command line contains pattern may be left
+  local i; for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "$2" >/dev/null || { echo "ok    $1"; return; }; sleep 0.2; done
+  echo "FAIL  $1"; pgrep -fl "$2"; pkill -9 -f "$2"; fail=1
+}
+
+cores=$(getconf _NPROCESSORS_ONLN)
+head=$(ftb --filter testPassing "$FIX" 2>&1 >/dev/null)
+check "the default number of workers is the number of cores" "| $cores workers |" "$head"
+
+cat > "$W/ManyTest.php" <<'PHP'
+<?php
+file_put_contents(getenv('FT_LOADS'), "x\n", FILE_APPEND);
+class ManyTest extends \PHPUnit\Framework\TestCase {
+    public static $n = 0;
+    public function prov() { return array_map(function ($i) { return [$i]; }, range(1, 60)); }
+    /** @dataProvider prov */
+    public function testMany($i) {
+        file_put_contents(getenv('FT_PIDS'), getmypid() . "\n", FILE_APPEND);
+        $this->assertSame(1, ++self::$n);
+    }
+}
+PHP
+many=$(FT_LOADS="$TMP/loads" FT_PIDS="$TMP/pids" ftb -j2 "$W/ManyTest.php" 2>/dev/null | grep -a '^Tests:')
+check "tests that share a worker do not share state" "Tests: 60, Assertions: 60." "$many"
+check "every test has its own process" "60" "$(sort -u "$TMP/pids" | wc -l | tr -d ' ')"
+loads=$(wc -l < "$TMP/loads" | tr -d ' ')
+if [ "$loads" -lt 30 ]; then echo "ok    the test file is loaded once per chunk ($loads loads for 60 tests)"; else echo "FAIL  the test file was loaded $loads times for 60 tests"; fail=1; fi
+
+cat > "$W/DiesTest.php" <<'PHP'
+<?php
+class DiesTest extends \PHPUnit\Framework\TestCase {
+    public function testBefore() { $this->assertTrue(true); }
+    public function testKilled() { posix_kill(getmypid(), SIGKILL); }
+    public function testExits() { exit(0); }
+    public function testAfter() { $this->assertTrue(true); }
+}
+PHP
+start=$(date +%s)
+dies=$(ftb -j1 "$W/DiesTest.php" 2>/dev/null | grep -a '^Tests:')
+check "a test that dies is one error and its neighbours still run" "Tests: 4, Assertions: 2, Errors: 2." "$dies"
+dfast=$(ftb -j1 --fast "$W/DiesTest.php" 2>/dev/null | grep -a '^Tests:')
+check "--fast re-runs the tests of a worker that died" "Tests: 4, Assertions: 2, Errors: 2." "$dfast"
+took=$(( $(date +%s) - start ))
+if [ "$took" -lt 30 ]; then echo "ok    dying tests do not stall the run (${took}s)"; else echo "FAIL  dying tests stalled the run for ${took}s"; fail=1; fi
+
+# the alias: marker makes --fast isolate this file per test; the hanging test also starts a process of its own
+cat > "$W/HangTest.php" <<'PHP'
+<?php
+class HangTest extends \PHPUnit\Framework\TestCase {
+    const MARK = 'alias:x';
+    public function testA() { $this->assertTrue(true); }
+    public function testHang() { exec('sleep 30.0' . getenv('FT_MARK')); }
+    public function testC() { $this->assertTrue(true); }
+}
+PHP
+for mode in "" "--fast"; do
+  start=$(date +%s)
+  hang=$(FT_MARK=$$ ftb -j1 $mode --timeout 1 "$W/HangTest.php" 2>/dev/null | grep -a '^Tests:')
+  took=$(( $(date +%s) - start ))
+  check "timeout ${mode:-isolated}: only the hanging test is an error" "Tests: 3, Assertions: 2, Errors: 1." "$hang"
+  if [ "$took" -lt 5 ]; then echo "ok    timeout ${mode:-isolated}: returned in ${took}s"; else echo "FAIL  timeout ${mode:-isolated}: took ${took}s"; fail=1; fi
+  gone "timeout ${mode:-isolated}: no test process is left behind" "$W/HangTest.php"
+  gone "timeout ${mode:-isolated}: no process started by the test is left behind" "sleep 30.0$$"
+done
+
+for sig in INT TERM; do
+  FT_MARK=$$ php "$HERE/bin/forktest" --bootstrap "$BOOT" "$W/HangTest.php" >/dev/null 2>&1 & pid=$!
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do pgrep -f "sleep 30.0$$" >/dev/null && break; sleep 0.2; done
+  kill -$sig $pid; wait $pid 2>/dev/null; rc=$?
+  check "SIG$sig ends the run" "$([ $sig = INT ] && echo 130 || echo 143)" "$rc"
+  gone "SIG$sig leaves no process behind" "sleep 30.0$$"
+done
+
+cat > "$W/LoadTest.php" <<'PHP'
+<?php
+sleep(1);
+class LoadTest extends \PHPUnit\Framework\TestCase { public function testLoad() { $this->assertTrue(true); } }
+PHP
+secs=$(ftb "$W/LoadTest.php" 2>/dev/null | sed -n 's/^Time: \([0-9]*\).*/\1/p')
+if [ "${secs:-0}" -ge 2 ]; then echo "ok    Time includes discovery"; else echo "FAIL  Time does not include discovery (${secs}s)"; fail=1; fi
+
+if php -r 'exit(function_exists("xdebug_info") ? 0 : 1);'; then
+  cat > "$W/XdebugTest.php" <<'PHP'
+<?php
+class XdebugTest extends \PHPUnit\Framework\TestCase {
+    public function testMode() { $this->assertSame(getenv('FT_WANT'), implode(',', xdebug_info('mode'))); }
+}
+PHP
+  # turn Xdebug on through an extra ini directory: setting XDEBUG_MODE would count as the user's choice
+  mkdir "$TMP/ini"; echo "xdebug.mode=develop" > "$TMP/ini/zz.ini"
+  x1=$(env -u XDEBUG_MODE PHP_INI_SCAN_DIR=":$TMP/ini" FT_WANT= php "$HERE/bin/forktest" --bootstrap "$BOOT" "$W/XdebugTest.php" 2>/dev/null | grep -a '^Tests:')
+  check "Xdebug is switched off by default" "Tests: 1, Assertions: 1." "$x1"
+  x2=$(XDEBUG_MODE=develop FT_WANT=develop ftb "$W/XdebugTest.php" 2>/dev/null | grep -a '^Tests:')
+  check "XDEBUG_MODE is respected" "Tests: 1, Assertions: 1." "$x2"
+else
+  echo "skip  Xdebug checks (Xdebug 3.1 or newer is not loaded)"
+fi
+
 # --- impact selection, in a throwaway git repo -------------------------------------------------------------
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"; rm -f "$JX"' EXIT
+TMP="$BASE/impact"
 mkdir -p "$TMP/src" "$TMP/tests"
 cat > "$TMP/src/Calc.php" <<'PHP'
 <?php

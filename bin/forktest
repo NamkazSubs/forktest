@@ -71,6 +71,9 @@ function cpuCount(): int
     if ($n < 1 && is_readable('/proc/cpuinfo')) {
         $n = substr_count((string) file_get_contents('/proc/cpuinfo'), "\nprocessor");
     }
+    if ($n < 1) {   // macOS / BSD
+        $n = (int) trim((string) @shell_exec('sysctl -n hw.ncpu 2>/dev/null'));
+    }
     return max(1, $n ?: 4);
 }
 
@@ -192,17 +195,27 @@ if (!function_exists('pcntl_fork') || !function_exists('posix_kill')) {
     exit(2);
 }
 
-// opcache.enable_cli is PHP_INI_SYSTEM (no ini_set), so re-exec once with it on. Forked children share the
-// compiled scripts. Only this process tree is affected: php.ini and any running PHP-FPM/web app are untouched.
-if ($cli['opcache']
-    && !filter_var(ini_get('opcache.enable_cli'), FILTER_VALIDATE_BOOLEAN)
-    && extension_loaded('Zend OPcache')
-    && !getenv('FORKTEST_REEXEC')
-    && function_exists('pcntl_exec')
-) {
-    putenv('FORKTEST_REEXEC=1');
-    pcntl_exec(PHP_BINARY, array_merge(['-d', 'opcache.enable_cli=1'], $argv));
-    // exec failed: carry on without opcache
+// opcache.enable_cli and xdebug.mode are read at startup (no ini_set), so re-exec once with opcache on and Xdebug off.
+// Forked children share the compiled scripts. Only this process tree is affected: php.ini and any running PHP-FPM/web
+// app are untouched. Set XDEBUG_MODE to keep Xdebug (for example XDEBUG_MODE=debug for breakpoints).
+if (getenv('FORKTEST_REEXEC')) {
+    putenv('FORKTEST_REEXEC');   // do not leak the marker into the tests
+    unset($_SERVER['FORKTEST_REEXEC'], $_ENV['FORKTEST_REEXEC']);
+} elseif (function_exists('pcntl_exec')) {
+    $ini = [];
+    if ($cli['opcache'] && extension_loaded('Zend OPcache')
+        && !filter_var(ini_get('opcache.enable_cli'), FILTER_VALIDATE_BOOLEAN)) {
+        array_push($ini, '-d', 'opcache.enable_cli=1');
+    }
+    if (extension_loaded('xdebug') && getenv('XDEBUG_MODE') === false
+        && !in_array(ini_get('xdebug.mode'), [false, '', 'off'], true)) {
+        array_push($ini, '-d', 'xdebug.mode=off');
+    }
+    if ($ini) {
+        putenv('FORKTEST_REEXEC=1');
+        pcntl_exec(PHP_BINARY, array_merge($ini, $argv));
+        putenv('FORKTEST_REEXEC');   // exec failed: carry on with the current settings
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -659,34 +672,68 @@ function runTestCase(string $class, TestCase $t, int $idx): array
     return $out;
 }
 
+/** SIGKILL a worker and everything it started (each worker leads its own process group). */
+function killWorker(int $pid): void
+{
+    if (!@posix_kill(-$pid, SIGKILL)) {
+        posix_kill($pid, SIGKILL);
+    }
+}
+
 /**
  * Run $child($item, $sock) in a forked process per item (max $jobs at once). The child writes json lines;
  * $onLine($item, array) is called per line, $onEnd($item, int $lines, string $why) once the child is gone.
+ * A {"type":"bye"} line ends the item at once, even if a process left behind by a test still holds the socket.
+ * $idleFor($item) gives the seconds without output after which the worker is killed (default: --timeout).
  */
-function forkMap(array $items, int $jobs, callable $child, callable $onLine, callable $onEnd, int $idle = 0): void
+function forkMap(array $items, int $jobs, callable $child, callable $onLine, callable $onEnd, ?callable $idleFor = null): void
 {
-    $idle    = $idle ?: (int) $GLOBALS['forktest_timeout'];
     $queue   = $items;
     $running = [];
+    $killAll = static function () use (&$running): void {
+        foreach (array_keys($running) as $pid) {
+            killWorker($pid);
+            pcntl_waitpid($pid, $st);
+        }
+    };
+    // workers are outside the terminal's foreground process group, so Ctrl-C has to be passed on to them
+    $async = pcntl_async_signals(true);
+    foreach ([SIGINT, SIGTERM, SIGHUP] as $sig) {
+        pcntl_signal($sig, static function (int $signo) use ($killAll): void {
+            $killAll();
+            exit(128 + $signo);
+        });
+    }
+    $restore = static function () use ($async): void {
+        foreach ([SIGINT, SIGTERM, SIGHUP] as $sig) {
+            pcntl_signal($sig, SIG_DFL);
+        }
+        pcntl_async_signals($async);
+    };
     while ($queue || $running) {
         if ($GLOBALS['forktest_stopped']) {
             // --stop-on-failure: drop the queue and kill whatever is still running
-            foreach ($running as $pid => $r) {
-                posix_kill($pid, SIGKILL);
-                pcntl_waitpid($pid, $st);
-                fclose($r['sock']);
-            }
-            return;
+            $killAll();
+            break;
         }
         while ($queue && count($running) < $jobs) {
             $item = array_shift($queue);
             $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
-            $pid  = pcntl_fork();
+            // hold signals back until the worker is registered (parent) or has its own handlers (child)
+            pcntl_sigprocmask(SIG_BLOCK, [SIGINT, SIGTERM, SIGHUP], $oldMask);
+            $pid = pcntl_fork();
             if ($pid === -1) {
                 fwrite(STDERR, "forktest: pcntl_fork failed\n");
+                $killAll();
                 exit(2);
             }
             if ($pid === 0) {
+                posix_setpgid(0, 0);
+                $restore();
+                // a background process group that touches the terminal would be stopped; let the call fail instead
+                pcntl_signal(SIGTTIN, SIG_IGN);
+                pcntl_signal(SIGTTOU, SIG_IGN);
+                pcntl_sigprocmask(SIG_SETMASK, $oldMask);
                 fclose($pair[0]);
                 $child($item, $pair[1]);
                 fclose($pair[1]);
@@ -694,15 +741,18 @@ function forkMap(array $items, int $jobs, callable $child, callable $onLine, cal
                 posix_kill(posix_getpid(), SIGKILL);
                 exit(0);
             }
+            @posix_setpgid($pid, $pid);   // also done by the child: whoever comes first
             fclose($pair[1]);
             stream_set_blocking($pair[0], false);
-            $running[$pid] = ['sock' => $pair[0], 'buf' => '', 'item' => $item, 'last' => microtime(true), 'lines' => 0];
+            $running[$pid] = ['sock' => $pair[0], 'buf' => '', 'item' => $item, 'last' => microtime(true), 'lines' => 0,
+                              'bye' => false, 'idle' => $idleFor ? $idleFor($item) : (int) $GLOBALS['forktest_timeout']];
+            pcntl_sigprocmask(SIG_SETMASK, $oldMask);
         }
 
         $read = array_map(static function ($r) { return $r['sock']; }, $running);
         $w = $e = null;
-        if (stream_select($read, $w, $e, 1) === false) {
-            break;
+        if (@stream_select($read, $w, $e, 1) === false) {
+            continue;   // interrupted by a signal
         }
         foreach ($running as $pid => &$r) {
             if (in_array($r['sock'], $read, true)) {
@@ -711,29 +761,43 @@ function forkMap(array $items, int $jobs, callable $child, callable $onLine, cal
                     $r['buf'] .= $chunk;
                     $r['last'] = microtime(true);
                 }
-                while (($p = strpos($r['buf'], "\n")) !== false) {
+                while (!$GLOBALS['forktest_stopped'] && ($p = strpos($r['buf'], "\n")) !== false) {
                     $line     = substr($r['buf'], 0, $p);
                     $r['buf'] = substr($r['buf'], $p + 1);
                     $dec      = json_decode($line, true);
-                    if (is_array($dec)) {
-                        $r['lines']++;
-                        $onLine($r['item'], $dec);
+                    if (!is_array($dec)) {
+                        continue;
                     }
+                    if (($dec['type'] ?? '') === 'bye') {
+                        $r['bye'] = true;
+                        if ($dec['kill']) {
+                            killWorker($pid);   // a test timed out: also end the processes it started
+                        }
+                        continue;
+                    }
+                    $r['lines']++;
+                    $onLine($r['item'], $dec);
                 }
             }
-            $timedOut = microtime(true) - $r['last'] > $idle;
-            if (feof($r['sock']) || $timedOut) {
+            if ($GLOBALS['forktest_stopped']) {
+                break;
+            }
+            $timedOut = !$r['bye'] && microtime(true) - $r['last'] > $r['idle'];
+            if ($r['bye'] || $timedOut || feof($r['sock'])) {
                 if ($timedOut) {
-                    posix_kill($pid, SIGKILL);
+                    killWorker($pid);
+                } else {
+                    posix_kill($pid, SIGKILL);   // it has nothing more to say, but may hang in its module shutdown
                 }
                 pcntl_waitpid($pid, $st);
-                $onEnd($r['item'], $r['lines'], $timedOut ? "timed out: no result for {$idle} s (see --timeout)" : 'child produced no result');
+                $onEnd($r['item'], $r['lines'], $timedOut ? "timed out: no result for {$r['idle']} s (see --timeout)" : 'child produced no result');
                 fclose($r['sock']);
                 unset($running[$pid]);
             }
         }
         unset($r);
     }
+    $restore();
 }
 
 function sender($sock): callable
@@ -745,7 +809,7 @@ function sender($sock): callable
 }
 
 /** Child wrapper for single-result children: discard output, send exactly one result, convert fatals. */
-function childGuard(string $name, $sock, callable $body): void
+function childGuard(string $name, $sock, callable $body, int $idx = -1): void
 {
     $sent = false;
     $send = sender($sock);
@@ -755,31 +819,141 @@ function childGuard(string $name, $sock, callable $body): void
             $send($r);
         }
     };
-    register_shutdown_function(static function () use ($once, $name): void {
+    register_shutdown_function(static function () use ($once, $name, $idx): void {
         $e = error_get_last();
-        $once(['type' => 'res', 'name' => $name, 'status' => 'error', 'assertions' => 0,
+        $once(['type' => 'res', 'idx' => $idx, 'name' => $name, 'status' => 'error', 'assertions' => 0,
                'msg' => 'process died: ' . ($e['message'] ?? 'no result') . ($e ? " in {$e['file']}:{$e['line']}" : '')]);
+        // no regular module shutdown in a forked child: some extensions (grpc) deadlock in it
+        posix_kill(posix_getpid(), SIGKILL);
     });
     ob_start(static function () { return ''; });
     try {
         $once($body());
     } catch (\Throwable $e) {
-        $once(['type' => 'res', 'name' => $name, 'status' => 'error', 'assertions' => 0, 'msg' => TestFailure::exceptionToString($e)]);
+        $once(['type' => 'res', 'idx' => $idx, 'name' => $name, 'status' => 'error', 'assertions' => 0, 'msg' => TestFailure::exceptionToString($e)]);
     }
 }
 
-/** Per-test execution child (re-loads the file, picks test #idx). */
-$execTask = static function (array $task, $sock): void {
-    childGuard($task['name'], $sock, static function () use ($task): array {
-        $all = loadTests($task['file']);
-        if (!isset($all[$task['idx']]) || clean($all[$task['idx']][1]->toString()) !== clean($task['name'])) {
-            return ['type' => 'res', 'name' => $task['name'], 'status' => 'error', 'assertions' => 0,
-                    'msg' => 'test list changed between discovery and execution'];
+/**
+ * Run $tasks one after the other, each in its own forked child. $tests is the loaded file; nothing in it has run yet, so
+ * every child starts from the state a process has right after loading the file. Must run in a forkMap worker.
+ * After each test an "end" line follows, so the parent notices a test that died without a result.
+ */
+function runIsolated(array $tests, array $tasks, $sock): void
+{
+    $send    = sender($sock);
+    $timeout = (int) $GLOBALS['forktest_timeout'];
+    $parent  = posix_getppid();
+    $kill    = false;
+    pcntl_signal(SIGALRM, static function (): void {
+    }, false);   // only there to interrupt waitpid()
+    foreach ($tasks as $task) {
+        if (posix_getppid() !== $parent) {
+            break;   // forktest itself is gone
         }
-        [$class, $t] = $all[$task['idx']];
-        return runTestCase($class, $t, $task['idx']);
-    });
-};
+        $pid = pcntl_fork();
+        if ($pid === 0) {
+            pcntl_signal(SIGALRM, SIG_DFL);
+            childGuard($task['name'], $sock, static function () use ($task, $tests): array {
+                $idx = $task['idx'];
+                if (!isset($tests[$idx]) || clean($tests[$idx][1]->toString()) !== clean($task['name'])) {
+                    return ['type' => 'res', 'idx' => $idx, 'name' => $task['name'], 'status' => 'error', 'assertions' => 0,
+                            'msg' => 'test list changed between discovery and execution'];
+                }
+                return runTestCase($tests[$idx][0], $tests[$idx][1], $idx);
+            }, $task['idx']);
+            posix_kill(posix_getpid(), SIGKILL);
+            exit(0);
+        }
+        $why = 'child produced no result';
+        if ($pid === -1) {
+            $why = 'pcntl_fork failed';
+        } else {
+            $deadline = microtime(true) + $timeout;
+            pcntl_alarm($timeout);
+            while (pcntl_waitpid($pid, $st) === -1 && pcntl_get_last_error() === PCNTL_EINTR) {
+                pcntl_signal_dispatch();
+                if (microtime(true) >= $deadline - 0.1) {
+                    posix_kill($pid, SIGKILL);
+                    $why  = "timed out: no result for $timeout s (see --timeout)";
+                    $kill = true;
+                } else {
+                    pcntl_alarm(max(1, (int) ceil($deadline - microtime(true))));
+                }
+            }
+            pcntl_alarm(0);
+        }
+        // the leading newline ends a line that a killed test may have left half-written
+        fwrite($sock, "\n");
+        $send(['type' => 'end', 'idx' => $task['idx'], 'name' => $task['name'], 'why' => $why]);
+    }
+    $send(['type' => 'bye', 'kill' => $kill]);
+}
+
+/** Workers that call runIsolated() time their tests themselves; the parent only steps in when the worker hangs. */
+function isolatedIdle(): int
+{
+    return (int) $GLOBALS['forktest_timeout'] + 5;
+}
+
+/**
+ * Split tasks into chunks of one file each: a worker loads the file once per chunk instead of once per test. Chunks
+ * shrink towards the end of the run, so that a few slow tests cannot pile up on one worker while the others are idle.
+ */
+function chunkTasks(array $tasks, int $jobs): array
+{
+    $byFile = [];
+    foreach ($tasks as $t) {
+        $byFile[$t['file']][] = $t;
+    }
+    $left   = count($tasks);
+    $chunks = [];
+    foreach ($byFile as $list) {
+        for ($i = 0; $i < count($list); $i += $n) {
+            $n        = min(25, (int) ceil($left / ($jobs * 3)), count($list) - $i);
+            $chunks[] = array_slice($list, $i, $n);
+            $left    -= $n;
+        }
+    }
+    return $chunks;
+}
+
+/** Run every task in its own process and report each result exactly once. */
+function runTasks(array $tasks, int $jobs, callable $record, callable $errorRes): void
+{
+    $done = [];
+    forkMap(
+        chunkTasks($tasks, $jobs),
+        $jobs,
+        static function (array $chunk, $sock): void {
+            ob_start(static function () { return ''; });
+            try {
+                $tests = loadTests($chunk[0]['file']);
+            } catch (\Throwable $e) {
+                foreach ($chunk as $t) {
+                    sender($sock)(['type' => 'end', 'idx' => $t['idx'], 'name' => $t['name'], 'why' => TestFailure::exceptionToString($e)]);
+                }
+                return;
+            }
+            runIsolated($tests, $chunk, $sock);
+        },
+        static function (array $chunk, array $line) use (&$done, $record, $errorRes): void {
+            $seen = &$done[$chunk[0]['file']][$line['idx']];
+            if (!$seen) {
+                $seen = true;
+                $record($line['type'] === 'end' ? $errorRes($line['name'], $line['why']) : $line);
+            }
+        },
+        static function (array $chunk, int $lines, string $why) use (&$done, $record, $errorRes): void {
+            foreach ($chunk as $t) {
+                if (!isset($done[$t['file']][$t['idx']])) {
+                    $record($errorRes($t['name'], $why));
+                }
+            }
+        },
+        static function (): int { return isolatedIdle(); }
+    );
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Reporting state
@@ -842,7 +1016,7 @@ fprintf(STDERR, "forktest %s | %d files | %d workers | %s%s%s\n", FORKTEST_VERSI
 $t0 = microtime(true);
 
 // ---------------------------------------------------------------------------------------------------------------
-// Default mode: discovery child per file, then one child per test
+// Default mode: discovery child per file, then one child per test (forked by workers that load the file once)
 // ---------------------------------------------------------------------------------------------------------------
 if (!$cli['fast']) {
     $tasks = [];
@@ -936,20 +1110,7 @@ if (!$cli['fast']) {
     }
 
     $total = count($tasks);
-    $t0    = microtime(true);
-    forkMap(
-        $tasks,
-        $jobs,
-        $execTask,
-        static function (array $task, array $res) use ($record): void {
-            $record($res);
-        },
-        static function (array $task, int $lines, string $why) use ($record, $errorRes): void {
-            if ($lines === 0) {
-                $record($errorRes($task['name'], $why));
-            }
-        }
-    );
+    runTasks($tasks, $jobs, $record, $errorRes);
 } else {
     // -----------------------------------------------------------------------------------------------------------
     // --fast: one worker per file; files without alias:/overload: run all their tests in that one process
@@ -982,54 +1143,33 @@ if (!$cli['fast']) {
                 return;   // --list: discovery only, do not run anything
             }
 
-            $current = -1;
-            if ($item['inproc']) {
-                register_shutdown_function(static function () use (&$current, $send, $names): void {
-                    $e = error_get_last();
-                    if ($current >= 0 && $e) {
-                        $send(['type' => 'res', 'idx' => $current, 'name' => $names[$current], 'status' => 'error',
-                               'assertions' => 0, 'msg' => "process died: {$e['message']} in {$e['file']}:{$e['line']}"]);
-                    }
-                });
+            if (!$item['inproc']) {
+                $tasks = [];
+                foreach ($names as $i => $n) {
+                    $tasks[] = ['idx' => $i, 'name' => $n];
+                }
+                runIsolated($tests, $tasks, $sock);
+                return;
             }
+            $current = -1;
+            register_shutdown_function(static function () use (&$current, $send, $names): void {
+                $e = error_get_last();
+                if ($current >= 0 && $e) {
+                    $send(['type' => 'res', 'idx' => $current, 'name' => $names[$current], 'status' => 'error',
+                           'assertions' => 0, 'msg' => "process died: {$e['message']} in {$e['file']}:{$e['line']}"]);
+                }
+            });
             foreach ($tests as $i => [$class, $t]) {
                 $current = $i;
-                if ($item['inproc']) {
-                    try {
-                        $send(runTestCase($class, $t, $i));
-                    } catch (\Throwable $e) {
-                        $send(['type' => 'res', 'idx' => $i, 'name' => $names[$i], 'status' => 'error',
-                               'assertions' => 0, 'msg' => TestFailure::exceptionToString($e)]);
-                    }
-                    continue;
+                try {
+                    $send(runTestCase($class, $t, $i));
+                } catch (\Throwable $e) {
+                    $send(['type' => 'res', 'idx' => $i, 'name' => $names[$i], 'status' => 'error',
+                           'assertions' => 0, 'msg' => TestFailure::exceptionToString($e)]);
                 }
-                $pid = pcntl_fork();
-                if ($pid === 0) {
-                    $sent = false;
-                    $once = static function (array $r) use ($send, &$sent): void {
-                        if (!$sent) {
-                            $sent = true;
-                            $send($r);
-                        }
-                    };
-                    register_shutdown_function(static function () use ($once, $i, $names): void {
-                        $e = error_get_last();
-                        $once(['type' => 'res', 'idx' => $i, 'name' => $names[$i], 'status' => 'error', 'assertions' => 0,
-                               'msg' => 'process died: ' . ($e['message'] ?? 'no result') . ($e ? " in {$e['file']}:{$e['line']}" : '')]);
-                    });
-                    try {
-                        $once(runTestCase($class, $t, $i));
-                    } catch (\Throwable $e) {
-                        $once(['type' => 'res', 'idx' => $i, 'name' => $names[$i], 'status' => 'error',
-                               'assertions' => 0, 'msg' => TestFailure::exceptionToString($e)]);
-                    }
-                    posix_kill(posix_getpid(), SIGKILL);
-                    exit(0);
-                }
-                pcntl_waitpid($pid, $st);
             }
         },
-        static function (array $item, array $line) use (&$plan, &$total, $record, $loadError): void {
+        static function (array $item, array $line) use (&$plan, &$total, $record, $errorRes, $loadError): void {
             $f = $item['file'];
             if ($line['type'] === 'plan') {
                 $plan[$f] = ['n' => $line['n'], 'names' => $line['names'] ?? [], 'done' => []];
@@ -1039,8 +1179,11 @@ if (!$cli['fast']) {
                 }
                 return;
             }
+            if (isset($plan[$f]['done'][$line['idx']])) {
+                return;
+            }
             $plan[$f]['done'][$line['idx']] = true;
-            $record($line);
+            $record($line['type'] === 'end' ? $errorRes($line['name'], $line['why']) : $line);
         },
         static function (array $item, int $lines, string $why) use (&$plan, &$fallback, $record, $errorRes, $loadError): void {
             $f = $item['file'];
@@ -1061,6 +1204,9 @@ if (!$cli['fast']) {
                     $record($errorRes($plan[$f]['names'][$i] ?? "$f#$i", 'worker died before running this test (' . $why . ')'));
                 }
             }
+        },
+        static function (array $item): int {
+            return $item['inproc'] ? (int) $GLOBALS['forktest_timeout'] : isolatedIdle();
         }
     );
     if ($cli['list']) {
@@ -1073,19 +1219,7 @@ if (!$cli['fast']) {
     }
     if ($fallback) {
         fwrite(STDERR, sprintf("\n[fast] %d tests re-run isolated after a worker died\n", count($fallback)));
-        forkMap(
-            $fallback,
-            $jobs,
-            $execTask,
-            static function (array $task, array $res) use ($record): void {
-                $record($res);
-            },
-            static function (array $task, int $lines, string $why) use ($record, $errorRes): void {
-                if ($lines === 0) {
-                    $record($errorRes($task['name'], $why));
-                }
-            }
-        );
+        runTasks($fallback, $jobs, $record, $errorRes);
     }
 }
 
